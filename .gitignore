@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+.output/
+.env
+.env.local
+.env.*.local
+worker/.env
+*.log
+.DS_Store
+.vite/
+coverage/
+.vercel
+.turbo
+*.tsbuildinfo
