@@ -438,25 +438,28 @@ declare
   v_rows jsonb;
   v_count int;
   v_cmd text;
+  v_sql text;
 begin
   if not exists (select 1 from public.wa_admin_sessions where token::text = coalesce(p_token,'none') and expires_at > now()) then
     raise exception 'UNAUTHORIZED';
   end if;
-  if p_sql is null or length(trim(p_sql)) < 3 then
+  v_sql := trim(coalesce(p_sql,''));
+  v_sql := trim(trailing ';' from v_sql);
+  if length(v_sql) < 3 then
     raise exception 'EMPTY_SQL';
   end if;
-  v_cmd := upper(trim(p_sql));
+  v_cmd := upper(v_sql);
   if v_cmd like 'ALTER ROLE%' or v_cmd like 'DROP DATABASE%' or v_cmd like 'CREATE USER%' or v_cmd like 'ALTER USER%' then
     raise exception 'STATEMENT_BLOCKED';
   end if;
   if v_cmd like 'SELECT%' or v_cmd like 'WITH%' or v_cmd like 'TABLE%' then
-    execute 'select coalesce(jsonb_agg(t), ''[]''::jsonb) from (' || p_sql || ') t' into v_rows;
+    execute 'select coalesce(jsonb_agg(t), ''[]''::jsonb) from (' || v_sql || ') t' into v_rows;
     return jsonb_build_object('type','select','rows', coalesce(v_rows,'[]'::jsonb));
   else
-    execute p_sql;
+    execute v_sql;
     get diagnostics v_count = row_count;
     insert into public.wa_admin_audit_log (action, details)
-    values ('admin_sql', jsonb_build_object('sql', left(p_sql, 500), 'row_count', v_count));
+    values ('admin_sql', jsonb_build_object('sql', left(v_sql, 500), 'row_count', v_count));
     return jsonb_build_object('type','command','row_count', v_count);
   end if;
 end $$;
@@ -568,6 +571,9 @@ create policy wa_limits_select on public.wa_user_limits for select to authentica
 drop policy if exists wa_limits_write on public.wa_user_limits;
 create policy wa_limits_write on public.wa_user_limits for all to authenticated
   using (public.wa_admin_request()) with check (public.wa_admin_request());
+drop policy if exists wa_limits_self_insert on public.wa_user_limits;
+create policy wa_limits_self_insert on public.wa_user_limits for insert to authenticated
+  with check (user_id = auth.uid());
 
 -- wa_subscriptions
 drop policy if exists wa_subs_select on public.wa_subscriptions;
@@ -762,3 +768,15 @@ on conflict (key) do nothing;
 
 insert into public.wa_worker_status (id, status, version) values ('main', 'offline', '1.0.0')
 on conflict (id) do nothing;
+
+-- Public settings view (site name / registration toggle for the login + register pages)
+create or replace view public.wa_public_settings as
+  select key, value from public.wa_system_settings where key = 'general';
+grant select on public.wa_public_settings to anon, authenticated;
+
+-- Rule trigger counter
+create or replace function public.wa_bump_rule_trigger(p_rule_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  update public.wa_automation_rules set trigger_count = trigger_count + 1 where id = p_rule_id;
+end $$;
