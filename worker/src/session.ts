@@ -12,7 +12,7 @@ import { useSupabaseAuthState } from './auth-state.js';
 import {
   bumpMessageCounters, bumpRuleTrigger, bumpWorkflowRun, clearAuthState, db, fetchProvider,
   fetchRules, fetchWorkflows, getAccount, insertMessage, log, logErr, recordUsage,
-  updateAccount, upsertChat, upsertLead,
+  updateAccount, updateMessageStatus, upsertChat, upsertLead,
 } from './db.js';
 import { buildAiSystemPrompt, extractLeads, humanDelayMs, matchesRule, workflowTriggered } from './automation.js';
 import { generateAiReply, type ChatTurn } from './ai.js';
@@ -29,6 +29,8 @@ export interface SessionHandle {
 
 export class SessionManager {
   private sessions = new Map<string, SessionHandle>();
+  /** lid jid → phone jid mapping learned from contacts.upsert (WhatsApp LID addressing). */
+  private lidToPn = new Map<string, string>();
 
   get(accountId: string): WASocket | null {
     return this.sessions.get(accountId)?.sock ?? null;
@@ -141,6 +143,28 @@ export class SessionManager {
       }
     });
 
+    // Delivery lifecycle (sent → delivered → read) for real send verification.
+    sock.ev.on('messages.update', (updates) => {
+      for (const u of updates ?? []) {
+        const id = u?.key?.id;
+        const statusNum = (u?.update as { status?: number } | undefined)?.status;
+        if (!id || statusNum === undefined || statusNum === null) continue;
+        const status =
+          statusNum >= 4 ? 'read' : statusNum === 3 ? 'delivered' : statusNum === 2 ? 'sent' : statusNum === 0 ? 'failed' : null;
+        if (status) void updateMessageStatus(account.id, id, status);
+      }
+    });
+
+    // Learn lid→phone jid mappings from WhatsApp contacts for reliable addressing.
+    sock.ev.on('contacts.upsert', (contacts) => {
+      for (const c of contacts ?? []) {
+        const rec = c as { id?: string; lid?: string; jid?: string };
+        const lid = rec.lid || (rec.id?.endsWith('@lid') ? rec.id : undefined);
+        const pn = rec.jid || (rec.id?.endsWith('@s.whatsapp.net') ? rec.id : undefined);
+        if (lid && pn) this.lidToPn.set(lid, pn);
+      }
+    });
+
     // Pairing code flow
     if (method === 'pairing' && phone && !auth.state.creds.registered) {
       try {
@@ -204,16 +228,24 @@ export class SessionManager {
   }
 
   /* ---------------- messaging ---------------- */
-  async sendText(accountId: string, jid: string, text: string): Promise<boolean> {
+  async sendText(accountId: string, jid: string, text: string): Promise<string | null> {
     const sock = this.get(accountId);
-    if (!sock) return false;
-    try {
-      await sock.sendMessage(jid, { text });
-      return true;
-    } catch (e) {
-      logErr('sendMessage failed', e instanceof Error ? e.message : e);
-      return false;
+    if (!sock) return null;
+    // WhatsApp LID addressing: when we know the lid→phone mapping for this chat, try the
+    // phone-number jid first (most reliable delivery path), then fall back to the original jid.
+    const candidates: string[] = [];
+    const pn = this.lidToPn.get(jid);
+    if (pn) candidates.push(pn);
+    candidates.push(jid);
+    for (const target of candidates) {
+      try {
+        const sent = await sock.sendMessage(target, { text });
+        return sent?.key?.id ?? 'sent';
+      } catch (e) {
+        logErr(`sendMessage failed for ${target}`, e instanceof Error ? e.message : e);
+      }
     }
+    return null;
   }
 
   /* ---------------- incoming pipeline ---------------- */
@@ -251,12 +283,13 @@ export class SessionManager {
       isAutomated: false,
       automationType: null,
       timestamp,
+      waMessageId: msg.key.id ?? null,
     });
 
     await bumpMessageCounters(account.id, isFromMe ? 'out' : 'in');
     await updateAccount(account.id, { last_seen: new Date().toISOString() });
 
-    if (isFromMe || !text || isGroup) return; // automations run on direct incoming text messages
+    if (isFromMe || !text) return; // automations run on incoming text messages — direct chats AND groups
 
     // --- automation pipeline ---
     const limits = await this.getUserLimits(account.user_id);
@@ -270,15 +303,8 @@ export class SessionManager {
 
     let replied = false;
 
-    // 1) Welcome message (first ever message from this chat)
-    if (account.welcome_enabled && allowWelcome && account.welcome_message && chatId) {
-      const { data: msgCount } = await db
-        .from('wa_messages')
-        .select('id', { count: 'exact', head: true })
-        .eq('account_id', account.id)
-        .eq('chat_jid', jid)
-        .eq('direction', 'in');
-      // count via separate query for reliability
+    // 1) Welcome message (first ever message from this chat — direct chats only)
+    if (account.welcome_enabled && allowWelcome && !isGroup && chatId) {
       const { count } = await db
         .from('wa_messages')
         .select('*', { count: 'exact', head: true })
@@ -286,11 +312,11 @@ export class SessionManager {
         .eq('chat_jid', jid)
         .eq('direction', 'in');
       if ((count ?? 0) <= 1) {
-        await this.autoSend(account, jid, account.welcome_message, 'welcome', chatId);
+        const welcomeText = (account.welcome_message || '').trim() || 'Welcome! 👋 Thanks for contacting us.';
+        await this.autoSend(account, jid, welcomeText, 'welcome', chatId);
         await recordUsage(account.user_id, account.id, 'welcome');
         replied = true;
       }
-      void msgCount;
     }
 
     // 2) Keyword rules
@@ -311,6 +337,12 @@ export class SessionManager {
     // 3) AI replies
     if (!replied && account.ai_enabled && allowAi) {
       const provider = await fetchProvider(account.ai_provider_id);
+      if (!provider) {
+        // Surface misconfiguration instead of silently doing nothing (falls through to auto-reply).
+        await updateAccount(account.id, {
+          error_message: 'AI replies are enabled but no AI provider is configured — add one in Admin → AI APIs',
+        });
+      }
       if (provider) {
         const history = await this.buildHistory(account.id, jid, account.ai_history_length || 12);
         const systemPrompt = buildAiSystemPrompt(account.ai_prompt, account.name);
@@ -368,8 +400,8 @@ export class SessionManager {
     automationType: string,
     chatId: string | null
   ): Promise<void> {
-    const ok = await this.sendText(account.id, jid, text);
-    if (ok) {
+    const sentId = await this.sendText(account.id, jid, text);
+    if (sentId) {
       await insertMessage({
         accountId: account.id,
         userId: account.user_id,
@@ -382,8 +414,14 @@ export class SessionManager {
         isAutomated: true,
         automationType,
         timestamp: new Date().toISOString(),
+        waMessageId: sentId === 'sent' ? null : sentId,
       });
       await bumpMessageCounters(account.id, 'out');
+    } else {
+      // Surface send failures instead of silently dropping automated replies.
+      await updateAccount(account.id, {
+        error_message: `Automated ${automationType} reply failed to send — is the device connected?`,
+      });
     }
   }
 
@@ -536,8 +574,8 @@ export class SessionManager {
       case 'send_message': {
         const payload = job.payload as { jid?: string; text?: string };
         if (!accountId || !payload.jid || !payload.text) throw new Error('payload requires jid and text');
-        const ok = await this.sendText(accountId, payload.jid, payload.text);
-        if (!ok) throw new Error('send failed — is the account connected?');
+        const sentId = await this.sendText(accountId, payload.jid, payload.text);
+        if (!sentId) throw new Error('send failed — is the account connected?');
         await insertMessage({
           accountId,
           userId: job.user_id,
@@ -550,6 +588,7 @@ export class SessionManager {
           isAutomated: false,
           automationType: 'manual',
           timestamp: new Date().toISOString(),
+          waMessageId: sentId === 'sent' ? null : sentId,
         });
         await bumpMessageCounters(accountId, 'out');
         return;
@@ -576,17 +615,24 @@ export class SessionManager {
 export function extractText(msg: proto.IWebMessageInfo): string {
   const m = msg.message;
   if (!m) return '';
+  // Unwrap edited / view-once / document-with-caption containers too.
+  const edited = m.editedMessage?.message ? m.editedMessage.message : null;
+  const container = edited ?? m;
   return (
-    m.conversation ||
-    m.extendedTextMessage?.text ||
-    m.imageMessage?.caption ||
-    m.videoMessage?.caption ||
-    m.buttonsResponseMessage?.selectedDisplayText ||
-    m.buttonsResponseMessage?.selectedButtonId ||
-    m.listResponseMessage?.title ||
-    m.listResponseMessage?.singleSelectReply?.selectedRowId ||
-    m.templateButtonReplyMessage?.selectedDisplayText ||
+    container.conversation ||
+    container.extendedTextMessage?.text ||
+    container.imageMessage?.caption ||
+    container.videoMessage?.caption ||
+    container.documentMessage?.caption ||
+    container.documentWithCaptionMessage?.message?.documentMessage?.caption ||
+    container.buttonsResponseMessage?.selectedDisplayText ||
+    container.buttonsResponseMessage?.selectedButtonId ||
+    container.listResponseMessage?.title ||
+    container.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    container.templateButtonReplyMessage?.selectedDisplayText ||
     m.ephemeralMessage?.message?.conversation ||
+    m.viewOnceMessage?.message?.imageMessage?.caption ||
+    m.viewOnceMessage?.message?.videoMessage?.caption ||
     ''
   );
 }
@@ -596,13 +642,15 @@ export function detectType(msg: proto.IWebMessageInfo): string {
   if (!m) return 'unknown';
   if (m.conversation) return 'text';
   if (m.extendedTextMessage) return 'text';
-  if (m.imageMessage) return 'image';
-  if (m.videoMessage) return 'video';
-  if (m.audioMessage) return 'audio';
-  if (m.stickerMessage) return 'sticker';
-  if (m.documentMessage) return 'document';
+  if (m.imageMessage || m.viewOnceMessage?.message?.imageMessage) return 'image';
+  if (m.videoMessage || m.viewOnceMessage?.message?.videoMessage) return 'video';
+  if (m.audioMessage || m.viewOnceMessage?.message?.audioMessage) return 'audio';
+  if (m.stickerMessage || m.lottieStickerMessage) return 'sticker';
+  if (m.documentMessage || m.documentWithCaptionMessage) return 'document';
   if (m.locationMessage) return 'location';
   if (m.contactMessage || m.contactsArrayMessage) return 'contact';
+  if (m.editedMessage) return 'edited';
+  if (m.reactionMessage) return 'reaction';
   return 'other';
 }
 

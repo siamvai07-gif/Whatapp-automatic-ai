@@ -205,6 +205,7 @@ export async function insertMessage(args: {
   isAutomated: boolean;
   automationType: string | null;
   timestamp: string;
+  waMessageId?: string | null;
 }): Promise<void> {
   await db.from('wa_messages').insert({
     account_id: args.accountId,
@@ -218,8 +219,18 @@ export async function insertMessage(args: {
     is_automated: args.isAutomated,
     automation_type: args.automationType,
     wa_timestamp: args.timestamp,
+    wa_message_id: args.waMessageId ?? null,
     created_at: new Date().toISOString(),
   });
+}
+
+/** Track WhatsApp delivery lifecycle (sent → delivered → read) via messages.update events. */
+export async function updateMessageStatus(accountId: string, waMessageId: string, status: string): Promise<void> {
+  await db
+    .from('wa_messages')
+    .update({ status })
+    .eq('account_id', accountId)
+    .eq('wa_message_id', waMessageId);
 }
 
 export async function bumpMessageCounters(accountId: string, direction: 'in' | 'out'): Promise<void> {
