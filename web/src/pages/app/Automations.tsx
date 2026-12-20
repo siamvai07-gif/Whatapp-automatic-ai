@@ -153,7 +153,7 @@ export default function Automations() {
             className="input flex-1"
             placeholder='Type an incoming message e.g. "price?"'
             value={tester.text}
-            onChange={(e) => setTester({ ...e.target.value && { text: e.target.value, result: '' } } as typeof tester)}
+            onChange={(e) => setTester({ text: e.target.value, result: '' })}
             onKeyDown={(e) => e.key === 'Enter' && testRule()}
           />
           <Button variant="ghost" onClick={testRule}>Test</Button>
