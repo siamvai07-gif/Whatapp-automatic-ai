@@ -87,8 +87,24 @@ export async function writeAuthState(accountId: string, key: string, value: unkn
   if (error) logErr('writeAuthState failed', key, error.message);
 }
 
+export async function writeAuthStateBatch(accountId: string, items: Array<{ key: string; value: unknown }>): Promise<void> {
+  if (!items.length) return;
+  const { error } = await db
+    .from('wa_auth_state')
+    .upsert(items.map((i) => ({ account_id: accountId, key: i.key, value: i.value as never })), { onConflict: 'account_id,key' });
+  if (error) {
+    logErr('writeAuthStateBatch failed', error.message);
+    throw error;
+  }
+}
+
 export async function clearAuthState(accountId: string): Promise<void> {
   await db.from('wa_auth_state').delete().eq('account_id', accountId);
+}
+
+export async function deleteAuthKeys(accountId: string, keys: string[]): Promise<void> {
+  if (!keys.length) return;
+  await db.from('wa_auth_state').delete().eq('account_id', accountId).in('key', keys);
 }
 
 /* ---------------- rules / providers / workflows ---------------- */
