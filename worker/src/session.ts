@@ -25,12 +25,24 @@ export interface SessionHandle {
   accountId: string;
   stopping: boolean;
   retry: number;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 export class SessionManager {
   private sessions = new Map<string, SessionHandle>();
   /** lid jid → phone jid mapping learned from contacts.upsert (WhatsApp LID addressing). */
   private lidToPn = new Map<string, string>();
+  // per-chat serial queue so automations never block message intake or other chats
+  private chatQueues = new Map<string, Promise<void>>();
+
+  private enqueueChat(key: string, task: () => Promise<void>): void {
+    const prev = this.chatQueues.get(key) ?? Promise.resolve();
+    const next = prev.then(task).catch((e) => logErr('chat task failed', e instanceof Error ? e.message : e));
+    this.chatQueues.set(key, next);
+    void next.then(() => {
+      if (this.chatQueues.get(key) === next) this.chatQueues.delete(key);
+    });
+  }
 
   get(accountId: string): WASocket | null {
     return this.sessions.get(accountId)?.sock ?? null;
@@ -63,7 +75,10 @@ export class SessionManager {
       markOnlineOnConnect: false,
       syncFullHistory: false,
       generateHighQualityLinkPreview: false,
-      retryRequestDelayMs: 500,
+      retryRequestDelayMs: 250,
+      keepAliveIntervalMs: 25_000,
+      shouldSyncHistoryMessage: () => false,
+      getMessage: async () => undefined,
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
     });
@@ -99,47 +114,66 @@ export class SessionManager {
       if (connection === 'close') {
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
-        const badSession = statusCode === DisconnectReason.badSession;
+        const restartRequired = statusCode === DisconnectReason.restartRequired;
         log(`[session] closed ${account.id} code=${statusCode} loggedOut=${loggedOut}`);
-        this.sessions.delete(account.id);
+        // only drop the map entry if it still belongs to this socket
+        if (this.sessions.get(account.id) === handle) this.sessions.delete(account.id);
 
         if (handle.stopping) return;
 
-        if (loggedOut || badSession) {
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          // another worker/instance owns this session; reconnecting would fight it forever
+          await updateAccount(account.id, {
+            status: 'disconnected',
+            error_message: 'Session opened elsewhere (connection replaced)',
+          });
+          return;
+        }
+
+        if (loggedOut) {
           await auth.clear();
           await updateAccount(account.id, {
             status: 'disconnected',
             qr_payload: null,
             pairing_code: null,
-            error_message: loggedOut ? 'Logged out from phone' : 'Session invalid — reconnect required',
+            error_message: 'Logged out from phone',
           });
           return;
         }
 
         // transient close — reconnect with backoff
-        handle.retry = Math.min(handle.retry + 1, 6);
-        const delay = Math.min(30_000, 2000 * 2 ** handle.retry);
-        await updateAccount(account.id, { status: 'connecting', error_message: 'Connection lost — reconnecting…' });
-        setTimeout(() => {
-          if (!this.sessions.has(account.id)) {
-            getAccount(account.id).then((fresh) => {
-              if (fresh && fresh.status !== 'disconnected') {
-                this.start(fresh, 'qr').catch((e) => logErr('reconnect failed', account.id, e));
-              }
-            });
-          }
-        }, delay);
+        // restartRequired (515) is the normal step right after QR/pairing: reconnect at once
+        const retry = restartRequired ? 0 : Math.min(handle.retry + 1, 6);
+        const delay = restartRequired ? 100 : Math.min(30_000, 500 * 2 ** retry);
+        void updateAccount(account.id, { status: 'connecting', error_message: restartRequired ? null : 'Connection lost — reconnecting…' });
+        const scheduleReconnect = (attempt: number, wait: number): void => {
+          setTimeout(() => {
+            if (this.sessions.has(account.id)) return;
+            getAccount(account.id)
+              .then((fresh) => {
+                if (!fresh || fresh.status === 'disconnected') return;
+                return this.start(fresh, 'qr').then(() => {
+                  const h = this.sessions.get(account.id);
+                  if (h) h.retry = attempt;
+                });
+              })
+              .catch((e) => {
+                logErr('reconnect failed', account.id, e instanceof Error ? e.message : e);
+                const n = Math.min(attempt + 1, 6);
+                scheduleReconnect(n, Math.min(30_000, 500 * 2 ** n));
+              });
+          }, wait);
+        };
+        scheduleReconnect(retry, delay);
       }
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
       for (const msg of messages) {
-        try {
-          await this.handleIncoming(account, msg);
-        } catch (e) {
-          logErr('handleIncoming failed', e instanceof Error ? e.message : e);
-        }
+        const jid = msg.key.remoteJid || '';
+        // serial per chat (keeps order), parallel across chats; never blocks the socket event loop
+        this.enqueueChat(`${account.id}:${jid}`, () => this.handleIncoming(account, msg));
       }
     });
 
@@ -286,8 +320,8 @@ export class SessionManager {
       waMessageId: msg.key.id ?? null,
     });
 
-    await bumpMessageCounters(account.id, isFromMe ? 'out' : 'in');
-    await updateAccount(account.id, { last_seen: new Date().toISOString() });
+    void bumpMessageCounters(account.id, isFromMe ? 'out' : 'in');
+    void updateAccount(account.id, { last_seen: new Date().toISOString() });
 
     if (isFromMe || !text) return; // automations run on incoming text messages — direct chats AND groups
 

@@ -5,10 +5,20 @@ import {
   heartbeat, insertMessage, listAccounts, log, logErr, markFollowUp, updateAccount,
 } from './db.js';
 
-const POLL_MS = Number(process.env.WORKER_POLL_MS || 3000);
+const POLL_MS = Number(process.env.WORKER_POLL_MS || 1000);
 const PORT = Number(process.env.PORT || 8080);
 
 let running = true;
+
+process.on('unhandledRejection', (e) => logErr('unhandledRejection', e instanceof Error ? e.stack : e));
+process.on('uncaughtException', (e) => logErr('uncaughtException', e instanceof Error ? e.stack : e));
+
+// jobs left 'processing' by a crashed/redeployed worker would otherwise be stuck forever
+async function requeueStuckJobs(): Promise<void> {
+  const cutoff = new Date(Date.now() - 2 * 60_000).toISOString();
+  const { data } = await db.from('wa_jobs').update({ status: 'pending' }).eq('status', 'processing').lt('created_at', cutoff).select('id');
+  if (data?.length) log('[boot] requeued stuck jobs:', data.length);
+}
 
 async function restoreSessions(): Promise<void> {
   try {
@@ -40,7 +50,8 @@ async function jobLoop(): Promise<void> {
       const jobs = await fetchPendingJobs(10);
       for (const job of jobs) {
         // mark processing atomically-ish
-        await db.from('wa_jobs').update({ status: 'processing' }).eq('id', job.id).eq('status', 'pending');
+        const { data: claimed } = await db.from('wa_jobs').update({ status: 'processing' }).eq('id', job.id).eq('status', 'pending').select('id');
+        if (!claimed?.length) continue; // another loop/instance took it
         try {
           await sessionManager.handleJob(job);
           await completeJob(job.id, { ok: true });
@@ -148,8 +159,9 @@ async function main(): Promise<void> {
   server.listen(PORT, '0.0.0.0', () => log(`[http] health endpoint on :${PORT}/health`));
 
   await heartbeat({ boot: true });
+  await requeueStuckJobs().catch((e) => logErr('requeueStuckJobs failed', e instanceof Error ? e.message : e));
+  void jobLoop(); // start serving jobs immediately; session restore must not delay them
   await restoreSessions();
-  void jobLoop();
   void followUpLoop();
   void heartbeatLoop();
   log('[boot] worker ready — polling jobs every', POLL_MS, 'ms');
