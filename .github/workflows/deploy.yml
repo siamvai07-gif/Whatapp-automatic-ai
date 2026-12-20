@@ -146,14 +146,14 @@ jobs:
           curl -sS -X POST "$SUPA/auth/v1/signup" -H "apikey: $ANON_KEY" -H "Content-Type: application/json" \
             -d "{\"email\":\"$EMAIL\",\"password\":\"Smoke#2026x!\"}" > /tmp/signup.json
           python3 - <<'PY'
-import json
-d = json.load(open('/tmp/signup.json'))
-sess = d.get('session') or {}
-tok = d.get('access_token') or sess.get('access_token') or ''
-open('/tmp/token.txt','w').write(tok)
-print('signup token length:', len(tok))
-print('user:', json.dumps(d.get('user', {}))[:140])
-PY
+          import json
+          d = json.load(open('/tmp/signup.json'))
+          sess = d.get('session') or {}
+          tok = d.get('access_token') or sess.get('access_token') or ''
+          open('/tmp/token.txt','w').write(tok)
+          print('signup token length:', len(tok))
+          print('user:', json.dumps(d.get('user', {}))[:140])
+          PY
           TOKEN=$(cat /tmp/token.txt)
 
           echo "== profile trigger + RLS self-read =="
@@ -187,12 +187,12 @@ PY
           curl -sS -X POST "$SUPA/rest/v1/rpc/wa_admin_login" -H "apikey: $ANON_KEY" -H "Content-Type: application/json" \
             -d "{\"p_key\":\"$ADMIN_KEY\"}" > /tmp/admin.json
           python3 - <<'PY'
-import json
-d = json.load(open('/tmp/admin.json'))
-tok = d.get('token', '')
-open('/tmp/admin_token.txt', 'w').write(tok)
-print('admin token length:', len(tok))
-PY
+          import json
+          d = json.load(open('/tmp/admin.json'))
+          tok = d.get('token', '')
+          open('/tmp/admin_token.txt', 'w').write(tok)
+          print('admin token length:', len(tok))
+          PY
           ADMIN_TOKEN=$(cat /tmp/admin_token.txt)
 
           echo "== wrong key must fail =="
