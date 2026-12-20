@@ -1,6 +1,6 @@
 import type { AuthenticationCreds, AuthenticationState, SignalDataTypeMap } from '@whiskeysockets/baileys';
 import { initAuthCreds, BufferJSON } from '@whiskeysockets/baileys';
-import { log, logErr, readAuthState, writeAuthState, clearAuthState } from './db.js';
+import { log, logErr, readAuthState, writeAuthStateBatch, deleteAuthKeys, clearAuthState } from './db.js';
 
 /**
  * Supabase-persisted Baileys auth state.
@@ -24,22 +24,32 @@ export async function useSupabaseAuthState(accountId: string): Promise<{
 
   const creds = (cache.get('creds') as AuthenticationCreds) ?? initAuthCreds();
 
-  const writeQueue: Array<{ key: string; value: unknown }> = [];
+  // pending writes keyed by key name so only the latest value per key is persisted
+  const pending = new Map<string, unknown>();
+  const pendingDeletes = new Set<string>();
   let flushing = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function flush(): Promise<void> {
     if (flushing) return;
     flushing = true;
     try {
-      while (writeQueue.length) {
-        const batch = writeQueue.splice(0, writeQueue.length);
-        for (const item of batch) {
-          try {
-            const serialized = JSON.parse(JSON.stringify(item.value, BufferJSON.replacer));
-            await writeAuthState(accountId, item.key, serialized);
-          } catch (e) {
-            logErr('auth-state write failed', item.key);
-          }
+      while (pending.size || pendingDeletes.size) {
+        const writes = [...pending.entries()];
+        const deletes = [...pendingDeletes];
+        pending.clear();
+        pendingDeletes.clear();
+        try {
+          await writeAuthStateBatch(
+            accountId,
+            writes.map(([key, value]) => ({ key, value: JSON.parse(JSON.stringify(value, BufferJSON.replacer)) }))
+          );
+          await deleteAuthKeys(accountId, deletes);
+        } catch (e) {
+          logErr('auth-state flush failed, will retry', e instanceof Error ? e.message : e);
+          for (const [k, v] of writes) if (!pending.has(k)) pending.set(k, v);
+          for (const k of deletes) pendingDeletes.add(k);
+          await new Promise((r) => setTimeout(r, 2000));
         }
       }
     } finally {
@@ -47,10 +57,19 @@ export async function useSupabaseAuthState(accountId: string): Promise<{
     }
   }
 
+  function schedule(): void {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void flush();
+    }, 150);
+  }
+
   function enqueue(key: string, value: unknown): void {
     cache.set(key, value);
-    writeQueue.push({ key, value });
-    void flush();
+    pending.set(key, value);
+    pendingDeletes.delete(key);
+    schedule();
   }
 
   const state: AuthenticationState = {
@@ -71,6 +90,9 @@ export async function useSupabaseAuthState(accountId: string): Promise<{
             const value = entries[id];
             if (value === undefined || value === null) {
               cache.delete(`${type}:${id}`);
+              pending.delete(`${type}:${id}`);
+              pendingDeletes.add(`${type}:${id}`);
+              schedule();
               continue;
             }
             enqueue(`${type}:${id}`, value);
@@ -85,7 +107,8 @@ export async function useSupabaseAuthState(accountId: string): Promise<{
     saveCreds: async () => enqueue('creds', state.creds),
     clear: async () => {
       cache.clear();
-      writeQueue.length = 0;
+      pending.clear();
+      pendingDeletes.clear();
       await clearAuthState(accountId);
       log('[auth] cleared session store for', accountId);
     },
