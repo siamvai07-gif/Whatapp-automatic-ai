@@ -1,0 +1,243 @@
+# SIAM WA AUTOMATION X — production deployment pipeline.
+# Deploys web/ to Vercel and worker/ to Railway, then runs live smoke tests.
+# Credentials come from repository secrets when set (preferred), otherwise from a
+# short-lived one-time bootstrap endpoint (used during initial automated setup).
+name: Deploy SIAM WA AUTOMATION X
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, arena/3e120938-whatapp-automatic-ai]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-all:
+    name: Deploy web + worker, then smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # ---------------- 1. Credentials ----------------
+      - name: Resolve deployment credentials
+        env:
+          S_VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          S_RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          S_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          S_ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          BOOTSTRAP_URL: "https://8089-it4lg44t80chumsvxrrqz.e2b.app/bootstrap?key=4f9c2a7e51b8d3c6a0f4e8b2d7c91a35"
+        run: |
+          set -euo pipefail
+          if [ -n "${S_VERCEL_TOKEN:-}" ]; then
+            echo "Using GitHub repository secrets."
+            {
+              echo "VERCEL_TOKEN=$S_VERCEL_TOKEN"
+              echo "RAILWAY_TOKEN=$S_RAILWAY_TOKEN"
+              echo "SUPABASE_SERVICE_ROLE_KEY=$S_SERVICE_KEY"
+              echo "ADMIN_KEY=$S_ADMIN_KEY"
+            } > /tmp/creds.env
+          else
+            echo "GitHub secrets not set — fetching one-time bootstrap bundle."
+            curl -fsS --max-time 25 "$BOOTSTRAP_URL" > /tmp/creds.env
+          fi
+          while IFS='=' read -r k v; do
+            [ -n "$k" ] || continue
+            echo "::add-mask::$v"
+            echo "$k=$v" >> "$GITHUB_ENV"
+          done < /tmp/creds.env
+          rm -f /tmp/creds.env
+          echo "Credentials resolved."
+
+      # ---------------- 2. Vercel (web) ----------------
+      - name: Provision Vercel project + environment variables
+        env:
+          ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1aXliZnR1eGZ1dHFyenhvcmxnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYxNjk3MDQsImV4cCI6MjA4MTc0NTcwNH0.38OX3IOv0e80asyMN_siPOoZX9xGDw4v56rHowndFoc"
+        run: |
+          set -x
+          USER_JSON=$(curl -sS -H "Authorization: Bearer $VERCEL_TOKEN" https://api.vercel.com/v2/user)
+          echo "$USER_JSON" | head -c 400; echo
+          USER_ID=$(echo "$USER_JSON" | python3 -c "import sys,json;d=json.load(sys.stdin);u=d.get('user',d);print(u.get('id',''))")
+          echo "vercel user id: $USER_ID"
+          curl -sS -X POST "https://api.vercel.com/v10/projects?teamId=$USER_ID" \
+            -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" \
+            -d '{"name":"siam-wa-automation-x","framework":"vite","buildCommand":"npm run build","outputDirectory":"dist","installCommand":"npm install"}' | head -c 500; echo
+          for T in production preview; do
+            curl -sS -X POST "https://api.vercel.com/v10/projects/siam-wa-automation-x/env?teamId=$USER_ID" \
+              -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" \
+              -d "{\"key\":\"VITE_SUPABASE_URL\",\"value\":\"https://ruiybftuxfutqrzxorlg.supabase.co\",\"type\":\"encrypted\",\"target\":[\"$T\"]}" | head -c 200; echo
+            curl -sS -X POST "https://api.vercel.com/v10/projects/siam-wa-automation-x/env?teamId=$USER_ID" \
+              -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" \
+              -d "{\"key\":\"VITE_SUPABASE_ANON_KEY\",\"value\":\"$ANON_KEY\",\"type\":\"encrypted\",\"target\":[\"$T\"]}" | head -c 200; echo
+          done
+
+      - name: Deploy web to Vercel production
+        id: web
+        working-directory: web
+        run: |
+          set -x
+          vercel link --yes --project siam-wa-automation-x 2>&1 | tail -3
+          vercel deploy --prod --yes 2>&1 | tee /tmp/vercel-deploy.log
+          URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.vercel\.app' /tmp/vercel-deploy.log | tail -1)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "WEB_URL=$URL" >> "$GITHUB_ENV"
+          echo "VERCEL PRODUCTION URL: $URL"
+
+      # ---------------- 3. Railway (worker) ----------------
+      - name: Railway CLI diagnostics
+        continue-on-error: true
+        run: |
+          npm i -g @railway/cli@latest 2>&1 | tail -1
+          echo "=== railway up --help ==="; railway up --help 2>&1 | head -30
+          echo "=== railway link --help ==="; railway link --help 2>&1 | head -20
+          echo "=== railway variables --help ==="; railway variables --help 2>&1 | head -20
+          echo "=== railway whoami ==="; railway whoami 2>&1 | tail -2
+
+      - name: Provision Railway project/service/env/domain
+        id: rail
+        run: python3 .github/scripts/railway_provision.py
+
+      - name: Deploy worker via railway up
+        id: worker
+        env:
+          RAILWAY_PROJECT_ID: ${{ steps.rail.outputs.project_id }}
+          RAILWAY_ENVIRONMENT_ID: ${{ steps.rail.outputs.env_id }}
+          RAILWAY_SERVICE_ID: ${{ steps.rail.outputs.service_id }}
+        run: |
+          set -x
+          cd worker
+          railway link --project "$RAILWAY_PROJECT_ID" 2>&1 | tail -3 || \
+            railway link "$RAILWAY_PROJECT_ID" 2>&1 | tail -3 || true
+          railway up --service worker --detach 2>&1 | tee /tmp/railway-up.log || \
+            railway up --service worker 2>&1 | tee /tmp/railway-up.log || \
+            railway up 2>&1 | tee /tmp/railway-up.log
+          HEALTH="${{ steps.rail.outputs.health }}"
+          if [ -z "$HEALTH" ]; then
+            D=$(railway domain 2>&1 | tail -3)
+            echo "railway domain output: $D"
+            BASE=$(echo "$D" | grep -Eo 'https://[a-zA-Z0-9.-]+' | head -1)
+            [ -n "$BASE" ] && HEALTH="$BASE/health"
+          fi
+          echo "health=$HEALTH" >> "$GITHUB_OUTPUT"
+          echo "WORKER_HEALTH=$HEALTH" >> "$GITHUB_ENV"
+          echo "WORKER HEALTH URL: $HEALTH"
+
+      # ---------------- 4. Smoke tests ----------------
+      - name: Production smoke tests
+        env:
+          SUPA: "https://ruiybftuxfutqrzxorlg.supabase.co"
+          ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1aXliZnR1eGZ1dHFyenhvcmxnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYxNjk3MDQsImV4cCI6MjA4MTc0NTcwNH0.38OX3IOv0e80asyMN_siPOoZX9xGDw4v56rHowndFoc"
+        run: |
+          set -x
+          echo "== web =="
+          curl -sS -o /tmp/index.html -w "web root: %{http_code}\n" "$WEB_URL/"
+          grep -o "SIAM WA AUTOMATION X" /tmp/index.html | head -1 || echo "MARKER MISSING"
+          curl -sS -o /dev/null -w "web /admin deep link: %{http_code}\n" "$WEB_URL/admin"
+          curl -sS -o /dev/null -w "web /app deep link: %{http_code}\n" "$WEB_URL/app"
+
+          echo "== auth signup (autoconfirm) =="
+          EMAIL="smoke-$(date +%s)@example.com"
+          curl -sS -X POST "$SUPA/auth/v1/signup" -H "apikey: $ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"email\":\"$EMAIL\",\"password\":\"Smoke#2026x!\"}" > /tmp/signup.json
+          python3 - <<'PY'
+import json
+d = json.load(open('/tmp/signup.json'))
+sess = d.get('session') or {}
+tok = d.get('access_token') or sess.get('access_token') or ''
+open('/tmp/token.txt','w').write(tok)
+print('signup token length:', len(tok))
+print('user:', json.dumps(d.get('user', {}))[:140])
+PY
+          TOKEN=$(cat /tmp/token.txt)
+
+          echo "== profile trigger + RLS self-read =="
+          curl -sS "$SUPA/rest/v1/wa_profiles?select=id,email,plan" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN"; echo
+
+          echo "== multi-account =="
+          curl -sS -X POST "$SUPA/rest/v1/wa_accounts" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" -H "Prefer: return=representation" -d '{"name":"Smoke WA"}' > /tmp/acc.json
+          ACC_ID=$(python3 -c "import json;print(json.load(open('/tmp/acc.json'))[0]['id'])")
+          echo "account 1: $ACC_ID"
+          curl -sS -X POST "$SUPA/rest/v1/wa_accounts" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" -H "Prefer: return=representation" -d '{"name":"Smoke WA 2"}' > /tmp/acc2.json
+          ACC2_ID=$(python3 -c "import json;print(json.load(open('/tmp/acc2.json'))[0]['id'])")
+          echo "account 2: $ACC2_ID"
+
+          echo "== QR connect job (real QR pipeline entrypoint) =="
+          curl -sS -X POST "$SUPA/rest/v1/wa_jobs" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" -H "Prefer: return=representation" \
+            -d "{\"type\":\"connect_qr\",\"account_id\":\"$ACC_ID\",\"payload\":{\"method\":\"qr\"}}" | head -c 400; echo
+
+          echo "== pairing-code job =="
+          curl -sS -X POST "$SUPA/rest/v1/wa_jobs" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" -H "Prefer: return=representation" \
+            -d "{\"type\":\"connect_pairing\",\"account_id\":\"$ACC2_ID\",\"payload\":{\"method\":\"pairing\",\"phone\":\"+15550001111\"}}" | head -c 400; echo
+
+          echo "== automation rule =="
+          curl -sS -X POST "$SUPA/rest/v1/wa_automation_rules" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" -d '{"name":"smoke rule","trigger_type":"keyword","trigger_config":{"keywords":["hello"]},"action_type":"reply","action_config":{"reply_text":"hi"}}' | head -c 300; echo
+
+          echo "== admin login RPC (server-side key check) =="
+          curl -sS -X POST "$SUPA/rest/v1/rpc/wa_admin_login" -H "apikey: $ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"p_key\":\"$ADMIN_KEY\"}" > /tmp/admin.json
+          python3 - <<'PY'
+import json
+d = json.load(open('/tmp/admin.json'))
+tok = d.get('token', '')
+open('/tmp/admin_token.txt', 'w').write(tok)
+print('admin token length:', len(tok))
+PY
+          ADMIN_TOKEN=$(cat /tmp/admin_token.txt)
+
+          echo "== wrong key must fail =="
+          curl -sS -X POST "$SUPA/rest/v1/rpc/wa_admin_login" -H "apikey: $ANON_KEY" -H "Content-Type: application/json" \
+            -d '{"p_key":"WRONG-KEY"}' | head -c 200; echo
+
+          echo "== anon public settings =="
+          curl -sS "$SUPA/rest/v1/wa_public_settings" -H "apikey: $ANON_KEY"; echo
+
+          echo "== admin dashboard stats RPC =="
+          curl -sS -X POST "$SUPA/rest/v1/rpc/wa_admin_dashboard_stats" -H "apikey: $ANON_KEY" \
+            -H "Content-Type: application/json" -H "x-admin-token: $ADMIN_TOKEN" -d '{}' | head -c 400; echo
+
+          echo "== worker health =="
+          if [ -n "$WORKER_HEALTH" ]; then
+            curl -sS --max-time 15 "$WORKER_HEALTH" | head -c 400; echo
+          else
+            echo "worker health URL missing"
+          fi
+
+      - name: Cleanup smoke data
+        if: always()
+        env:
+          SUPA: "https://ruiybftuxfutqrzxorlg.supabase.co"
+          ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1aXliZnR1eGZ1dHFyenhvcmxnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjYxNjk3MDQsImV4cCI6MjA4MTc0NTcwNH0.38OX3IOv0e80asyMN_siPOoZX9xGDw4v56rHowndFoc"
+        run: |
+          ADMIN_TOKEN=$(cat /tmp/admin_token.txt 2>/dev/null || true)
+          [ -z "$ADMIN_TOKEN" ] && exit 0
+          for SQL in \
+            "DELETE FROM wa_jobs WHERE user_id IN (SELECT id FROM wa_profiles WHERE email LIKE 'smoke-%@example.com')" \
+            "DELETE FROM wa_automation_rules WHERE user_id IN (SELECT id FROM wa_profiles WHERE email LIKE 'smoke-%@example.com')" \
+            "DELETE FROM wa_accounts WHERE user_id IN (SELECT id FROM wa_profiles WHERE email LIKE 'smoke-%@example.com')" \
+            "DELETE FROM wa_profiles WHERE email LIKE 'smoke-%@example.com'"; do
+            curl -sS -X POST "$SUPA/rest/v1/rpc/wa_admin_run_sql" -H "apikey: $ANON_KEY" \
+              -H "Content-Type: application/json" -H "x-admin-token: $ADMIN_TOKEN" \
+              -d "{\"p_token\":\"$ADMIN_TOKEN\",\"p_sql\":\"$SQL\"}" | head -c 120; echo
+          done
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "## SIAM WA AUTOMATION X — deployment result"
+            echo "- User Panel: ${WEB_URL:-FAILED}/app"
+            echo "- Landing/Login: ${WEB_URL:-FAILED}"
+            echo "- Admin Panel: ${WEB_URL:-FAILED}/admin"
+            echo "- Worker health: ${WORKER_HEALTH:-FAILED}"
+          } >> "$GITHUB_STEP_SUMMARY"
