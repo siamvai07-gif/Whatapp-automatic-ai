@@ -1,7 +1,5 @@
 # SIAM WA AUTOMATION X — production deployment pipeline.
 # Deploys web/ to Vercel and worker/ to Railway, then runs live smoke tests.
-# Credentials come from repository secrets when set (preferred), otherwise from a
-# short-lived one-time bootstrap endpoint (used during initial automated setup).
 name: Deploy SIAM WA AUTOMATION X
 
 on:
@@ -19,34 +17,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
-      # ---------------- 1. Credentials ----------------
+      # ---------------- 1. Credentials (repository secrets) ----------------
       - name: Resolve deployment credentials
         env:
           S_VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           S_RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           S_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           S_ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
-          BOOTSTRAP_URL: "https://8089-it4lg44t80chumsvxrrqz.e2b.app/bootstrap?key=4f9c2a7e51b8d3c6a0f4e8b2d7c91a35"
         run: |
           set -euo pipefail
-          if [ -n "${S_VERCEL_TOKEN:-}" ]; then
-            echo "Using GitHub repository secrets."
-            {
-              echo "VERCEL_TOKEN=$S_VERCEL_TOKEN"
-              echo "RAILWAY_TOKEN=$S_RAILWAY_TOKEN"
-              echo "SUPABASE_SERVICE_ROLE_KEY=$S_SERVICE_KEY"
-              echo "ADMIN_KEY=$S_ADMIN_KEY"
-            } > /tmp/creds.env
-          else
-            echo "GitHub secrets not set — fetching one-time bootstrap bundle."
-            curl -fsS --max-time 25 "$BOOTSTRAP_URL" > /tmp/creds.env
+          missing=""
+          for v in S_VERCEL_TOKEN S_RAILWAY_TOKEN S_SERVICE_KEY S_ADMIN_KEY; do
+            if [ -z "${!v:-}" ]; then missing="$missing $v"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing — add them at https://github.com/siamvai07-gif/Whatapp-automatic-ai/settings/secrets/actions and re-run."
+            exit 1
           fi
+          {
+            echo "VERCEL_TOKEN=$S_VERCEL_TOKEN"
+            echo "RAILWAY_TOKEN=$S_RAILWAY_TOKEN"
+            echo "SUPABASE_SERVICE_ROLE_KEY=$S_SERVICE_KEY"
+            echo "ADMIN_KEY=$S_ADMIN_KEY"
+          } > /tmp/creds.env
           while IFS='=' read -r k v; do
             [ -n "$k" ] || continue
             echo "::add-mask::$v"
@@ -101,6 +100,8 @@ jobs:
 
       - name: Provision Railway project/service/env/domain
         id: rail
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python3 .github/scripts/railway_provision.py
 
       - name: Deploy worker via railway up
